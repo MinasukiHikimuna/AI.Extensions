@@ -1,6 +1,7 @@
 using Cove.Core.DTOs;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
+using Pgvector;
 
 namespace AI.Faces;
 
@@ -71,38 +72,72 @@ internal sealed class AiFaceSuggester(
             : new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
 
         var suggestionsByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
-        foreach (var faceId in eligibleFaceIds)
+        // Bound the candidate and detection sets even when ranking a whole library.
+        foreach (var chunk in eligibleFaceIds.Chunk(20))
         {
-            var rawMatches = new List<RawFaceMatch>();
-            if (sourceEmbeddingsByFaceId.TryGetValue(faceId, out var faceSourceEmbeddings) && faceSourceEmbeddings.Count > 0)
+            var sources = chunk.SelectMany(id => sourceEmbeddingsByFaceId.GetValueOrDefault(id) ?? []).ToArray();
+            var matches = await FindLocalMatchesAsync(chunk, sources, cancellationToken);
+
+            var candidateIds = matches.Values.SelectMany(static rows => rows).Select(static m => m.FaceId).Distinct().ToArray();
+            var (faces, bestDetections) = await LoadLocalCandidatesAsync(candidateIds, cancellationToken);
+            foreach (var (faceId, rawMatches) in matches)
             {
-                foreach (var sourceEmbedding in faceSourceEmbeddings)
-                {
-                    var nearest = await embeddingService.KnnAsync(
-                        sourceEmbedding.Vector,
-                        CandidateK,
-                        new EmbeddingSearchOptions
-                        {
-                            HostType = EmbeddingHostType.Face,
-                            KindFamily = sourceEmbedding.KindFamily,
-                            Modality = sourceEmbedding.Modality,
-                            IsSemantic = sourceEmbedding.IsSemantic,
-                            SourceKey = sourceEmbedding.SourceKey,
-                        },
-                        cancellationToken);
-
-                    rawMatches.AddRange(nearest
-                        .Where(match => match.Embedding.HostId != faceId)
-                        .Select(match => new RawFaceMatch(match.Embedding.HostId, ClampSimilarity(1f - match.Distance))));
-                }
+                var local = BuildLocalSuggestions(rawMatches, faces, bestDetections);
+                referenceSuggestionsByFaceId.TryGetValue(faceId, out var references);
+                suggestionsByFaceId[faceId] = MergeAndRankSuggestions(local, references ?? []);
             }
-
-            var localSuggestions = rawMatches.Count == 0 ? [] : await BuildLocalSuggestionsAsync(rawMatches, cancellationToken);
-            referenceSuggestionsByFaceId.TryGetValue(faceId, out var referenceSuggestions);
-            suggestionsByFaceId[faceId] = MergeAndRankSuggestions(localSuggestions, referenceSuggestions ?? []);
         }
 
         return await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken);
+    }
+
+    // The minimum supported Cove SDK predates batch search. Bind the optional host method once.
+    private delegate Task<IReadOnlyList<IReadOnlyList<EmbeddingSearchResult>>> BatchSearch(
+        IEmbeddingService service, IReadOnlyList<Vector> queries, int k, EmbeddingSearchOptions options, CancellationToken ct);
+
+    private static readonly BatchSearch? SearchBatch = typeof(IEmbeddingService)
+        .GetMethod("KnnBatchAsync", [typeof(IReadOnlyList<Vector>), typeof(int), typeof(EmbeddingSearchOptions), typeof(CancellationToken)])
+        ?.CreateDelegate<BatchSearch>();
+
+    private async Task<Dictionary<int, List<RawFaceMatch>>> FindLocalMatchesAsync(
+        int[] faceIds, Embedding[] sources, CancellationToken cancellationToken)
+    {
+        var neighbors = new IReadOnlyList<EmbeddingSearchResult>[sources.Length];
+        foreach (var group in sources.Select((source, index) => (source, index))
+                     .GroupBy(x => new { x.source.KindFamily, x.source.Modality, x.source.IsSemantic, x.source.SourceKey, x.source.Dim }))
+        {
+            var options = new EmbeddingSearchOptions
+            {
+                HostType = EmbeddingHostType.Face,
+                KindFamily = group.Key.KindFamily,
+                Modality = group.Key.Modality,
+                IsSemantic = group.Key.IsSemantic,
+                SourceKey = group.Key.SourceKey,
+            };
+            if (SearchBatch is null || group.Count() == 1)
+            {
+                foreach (var (source, index) in group)
+                    neighbors[index] = await embeddingService.KnnAsync(source.Vector, CandidateK, options, cancellationToken);
+                continue;
+            }
+
+            var vectors = group.Select(x => x.source.Vector).ToArray();
+            var results = await SearchBatch(embeddingService, vectors, CandidateK, options, cancellationToken);
+            var position = 0;
+            foreach (var item in group)
+                neighbors[item.index] = results[position++];
+        }
+
+        // Preserve the original observation order even when a face has vectors from several models.
+        var matches = faceIds.ToDictionary(id => id, _ => new List<RawFaceMatch>());
+        for (var i = 0; i < sources.Length; i++)
+        {
+            var faceId = sources[i].HostId;
+            matches[faceId].AddRange(neighbors[i]
+                .Where(match => match.Embedding.HostId != faceId)
+                .Select(match => new RawFaceMatch(match.Embedding.HostId, ClampSimilarity(1f - match.Distance))));
+        }
+        return matches;
     }
 
     private async Task<IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>>> ApplyHostEvidenceBoostForBatchAsync(
@@ -273,9 +308,11 @@ internal sealed class AiFaceSuggester(
             .ToList();
     }
 
-    private async Task<IReadOnlyList<FaceSuggestionDto>> BuildLocalSuggestionsAsync(IReadOnlyList<RawFaceMatch> rawMatches, CancellationToken cancellationToken)
+    private async Task<(Dictionary<int, Face> Faces, Dictionary<int, Detection> BestDetections)> LoadLocalCandidatesAsync(
+        int[] candidateFaceIds, CancellationToken cancellationToken)
     {
-        var candidateFaceIds = rawMatches.Select(static m => m.FaceId).Distinct().ToArray();
+        if (candidateFaceIds.Length == 0) return ([], []);
+
         var candidateFaces = await faceRepository.FindFacesAsync(new FaceFilter
         {
             Ids = candidateFaceIds,
@@ -285,7 +322,7 @@ internal sealed class AiFaceSuggester(
             IncludePerformer = true,
         }, tracking: false, cancellationToken);
 
-        if (candidateFaces.Count == 0) return [];
+        if (candidateFaces.Count == 0) return ([], []);
         var candidateFaceDict = candidateFaces.ToDictionary(static f => f.Id);
         var matchedFaceIds = candidateFaceDict.Keys.ToArray();
 
@@ -299,6 +336,14 @@ internal sealed class AiFaceSuggester(
             .GroupBy(static d => (int)d.RefId!.Value)
             .ToDictionary(static g => g.Key, static g => g.OrderByDescending(static d => d.Score).ThenByDescending(static d => d.UpdatedAt).First());
 
+        return (candidateFaceDict, bestDetectionsByFaceId);
+    }
+
+    private static IReadOnlyList<FaceSuggestionDto> BuildLocalSuggestions(
+        IReadOnlyList<RawFaceMatch> rawMatches,
+        IReadOnlyDictionary<int, Face> candidateFaceDict,
+        IReadOnlyDictionary<int, Detection> bestDetectionsByFaceId)
+    {
         var suggestionInputs = rawMatches
             .Where(match => candidateFaceDict.ContainsKey(match.FaceId))
             .Select(match =>

@@ -7,6 +7,7 @@ using Cove.Data.Repositories;
 using Cove.Data.Services;
 
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -18,6 +19,44 @@ namespace AI.Extensions.Tests;
 
 public sealed class AiFaceSuggesterTests
 {
+    private sealed class DetectionCounter : IMaterializationInterceptor
+    {
+        public int Count { get; private set; }
+
+        public object InitializedInstance(MaterializationInterceptionData data, object entity)
+        {
+            if (entity is Detection)
+                Count++;
+            return entity;
+        }
+    }
+
+    [Fact]
+    public async Task Batch_LoadsSharedDetectionOnceAndKeepsScoresSeparate()
+    {
+        var counter = new DetectionCounter();
+        await using var provider = CreateProvider(counter: counter);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        db.Performers.Add(new Performer { Id = 11, Name = "Match" });
+        db.Faces.AddRange(
+            new Face { Id = 1, Label = "First", PrimarySourceKey = "first" },
+            new Face { Id = 2, Label = "Second", PrimarySourceKey = "second" },
+            new Face { Id = 3, Label = "Shared", PerformerId = 11, PrimarySourceKey = "shared" });
+        db.Embeddings.AddRange(
+            CreateFaceEmbedding(1, [1f, 0f]),
+            CreateFaceEmbedding(2, [0.8f, 0.6f]),
+            CreateFaceEmbedding(3, [1f, 0f]));
+        db.Detections.Add(CreateFaceDetection(3, DetectionHostType.Image, 101, 0.96f));
+        await db.SaveChangesAsync();
+
+        var suggester = scope.ServiceProvider.GetRequiredService<IFaceSuggester>();
+        var batch = await suggester.SuggestForBatchAsync([1, 2], 3, new FaceSuggestionOptions(false));
+
+        Assert.True(Assert.Single(batch[1]).Confidence > Assert.Single(batch[2]).Confidence);
+        Assert.Equal(1, counter.Count);
+    }
+
     [Fact]
     public async Task SuggestAsync_RanksPerformersAndSuppressesRejectedMatches()
     {
@@ -237,7 +276,7 @@ public sealed class AiFaceSuggesterTests
         }
     }
 
-    private static ServiceProvider CreateProvider(string? referenceRoot = null)
+    private static ServiceProvider CreateProvider(string? referenceRoot = null, DetectionCounter? counter = null)
     {
         var services = new ServiceCollection();
         var databaseName = $"ai-face-suggester-{Guid.NewGuid():N}";
@@ -246,7 +285,12 @@ public sealed class AiFaceSuggesterTests
         referenceRoot ??= Path.Combine(Path.GetTempPath(), $"ai-face-suggester-pack-{Guid.NewGuid():N}");
         Directory.CreateDirectory(referenceRoot);
 
-        services.AddDbContext<CoveContext>(options => options.UseInMemoryDatabase(databaseName, databaseRoot));
+        services.AddDbContext<CoveContext>(options =>
+        {
+            options.UseInMemoryDatabase(databaseName, databaseRoot);
+            if (counter != null)
+                options.AddInterceptors(counter);
+        });
         services.AddScoped<IFaceRepository, FaceRepository>();
         services.AddScoped<IEmbeddingRepository, EmbeddingRepository>();
         services.AddScoped<IDetectionRepository, DetectionRepository>();
